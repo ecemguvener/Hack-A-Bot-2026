@@ -16,7 +16,9 @@ Expected config format from UI:
 import argparse
 import asyncio
 import contextlib
+import hmac
 import json
+import os
 import signal
 import sys
 from typing import Optional, Set
@@ -53,6 +55,22 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--port", type=int, default=8080, help="WebSocket port")
     parser.add_argument("--path", default="/telemetry", help="Expected WS path from UI")
     parser.add_argument("--no-serial", action="store_true", help="Run WS only (no serial forwarding)")
+    parser.add_argument(
+        "--allowed-origins",
+        default=os.environ.get("BRIDGE_ALLOWED_ORIGINS", ""),
+        help="Comma-separated allowed Origin headers (empty allows localhost only when unset)",
+    )
+    parser.add_argument(
+        "--max-message-bytes",
+        type=int,
+        default=65536,
+        help="Maximum incoming WebSocket message size in bytes",
+    )
+    parser.add_argument(
+        "--auth-token",
+        default=os.environ.get("BRIDGE_AUTH_TOKEN", ""),
+        help="Optional Bearer token required on WebSocket connections",
+    )
     return parser.parse_args()
 
 
@@ -125,7 +143,33 @@ def serial_write_line(state: BridgeState, message: dict) -> None:
     state.serial_port.flush()
 
 
-async def ws_handler(websocket, path: str, state: BridgeState, expected_path: str) -> None:
+def _is_connection_allowed(websocket, allowed_origins: list[str], auth_token: str) -> bool:
+    headers = getattr(websocket, "request_headers", {}) or {}
+    origin = headers.get("Origin")
+    if allowed_origins and origin and origin not in allowed_origins:
+        return False
+    if auth_token:
+        auth_header = headers.get("Authorization", "")
+        if not auth_header.startswith("Bearer "):
+            return False
+        supplied = auth_header[len("Bearer "):].strip()
+        if not hmac.compare_digest(supplied, auth_token):
+            return False
+    return True
+
+
+async def ws_handler(
+    websocket,
+    path: str,
+    state: BridgeState,
+    expected_path: str,
+    allowed_origins: list[str],
+    auth_token: str,
+) -> None:
+    if not _is_connection_allowed(websocket, allowed_origins, auth_token):
+        await websocket.close(code=1008, reason="Unauthorized")
+        return
+
     if expected_path and path != expected_path:
         log(f"[ws] client connected on unexpected path: {path} (expected {expected_path})")
 
@@ -141,6 +185,9 @@ async def ws_handler(websocket, path: str, state: BridgeState, expected_path: st
                 payload = json.loads(msg)
             except json.JSONDecodeError:
                 log(f"[ws] ignoring non-json: {msg}")
+                continue
+            if not isinstance(payload, dict):
+                log("[ws] ignoring non-object JSON payload")
                 continue
 
             if payload.get("type") == "config":
@@ -171,10 +218,17 @@ async def run_server(args: argparse.Namespace) -> None:
     else:
         log("[serial] disabled (--no-serial)")
 
-    async def wrapped_handler(websocket, path):
-        await ws_handler(websocket, path, state, args.path)
+    allowed_origins = [o.strip() for o in args.allowed_origins.split(",") if o.strip()]
 
-    server = await websockets.serve(wrapped_handler, args.host, args.port)
+    async def wrapped_handler(websocket, path):
+        await ws_handler(websocket, path, state, args.path, allowed_origins, args.auth_token.strip())
+
+    server = await websockets.serve(
+        wrapped_handler,
+        args.host,
+        args.port,
+        max_size=args.max_message_bytes,
+    )
     log(f"[ws] listening on ws://{args.host}:{args.port}{args.path}")
 
     reader_task = asyncio.create_task(serial_reader_loop(state))
