@@ -208,7 +208,15 @@ function updateSafetyPanel(s) {
 }
 
 function setChip(el, label, value, level) {
-  el.innerHTML = `<span class="chip-label">${label}</span><span class="chip-value">${value}</span>`;
+  const labelSpan = document.createElement("span");
+  labelSpan.className = "chip-label";
+  labelSpan.textContent = String(label ?? "");
+
+  const valueSpan = document.createElement("span");
+  valueSpan.className = "chip-value";
+  valueSpan.textContent = String(value ?? "");
+
+  el.replaceChildren(labelSpan, valueSpan);
   el.className = `safety-chip ${level}`;
 }
 
